@@ -58,6 +58,7 @@ logging.getLogger("apscheduler").setLevel(logging.WARNING)
 COGS = [
     "cogs.study",
     "cogs.scheduler",
+    "cogs.conversation",
 ]
 
 
@@ -66,7 +67,8 @@ class StudyBot(commands.Bot):
 
     def __init__(self) -> None:
         intents = discord.Intents.default()
-        # Message content intent is NOT needed – we use slash commands only.
+        # Required to read message content for @mention / DM conversation handling.
+        intents.message_content = True
         super().__init__(
             command_prefix=commands.when_mentioned,  # prefix commands disabled
             intents=intents,

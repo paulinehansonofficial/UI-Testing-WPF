@@ -24,7 +24,8 @@ _CREATE_TOPICS = """
 CREATE TABLE IF NOT EXISTS topics (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT    NOT NULL UNIQUE,
-    description TEXT    NOT NULL DEFAULT ''
+    description TEXT    NOT NULL DEFAULT '',
+    active      INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -82,6 +83,14 @@ async def init_db(db_path: str = DB_PATH) -> None:
         await db.execute(_CREATE_REVIEW_SESSIONS)
         await db.execute(_CREATE_USER_SETTINGS)
         await db.execute(_INSERT_DEFAULT_SETTINGS)
+        # Migration: add active column for databases created before this version
+        try:
+            await db.execute(
+                "ALTER TABLE topics ADD COLUMN active INTEGER NOT NULL DEFAULT 0"
+            )
+            await db.commit()
+        except aiosqlite.OperationalError:
+            pass  # column already exists
         await db.commit()
     log.info("Database initialised at %s", db_path)
 
@@ -125,6 +134,7 @@ async def get_topics(db_path: str = DB_PATH) -> list[dict[str, Any]]:
                 t.id,
                 t.name,
                 t.description,
+                t.active,
                 COUNT(c.id)                                            AS card_count,
                 SUM(CASE WHEN c.next_review <= ? THEN 1 ELSE 0 END)   AS due_count
             FROM topics t
@@ -184,7 +194,7 @@ async def get_due_cards(limit: int = 1, db_path: str = DB_PATH) -> list[dict[str
             SELECT c.*, t.name AS topic_name
             FROM cards c
             JOIN topics t ON t.id = c.topic_id
-            WHERE c.next_review <= ?
+            WHERE c.next_review <= ? AND t.active = 1
             ORDER BY c.next_review ASC
             LIMIT ?
             """,
@@ -203,6 +213,7 @@ async def get_random_card(db_path: str = DB_PATH) -> dict[str, Any] | None:
             SELECT c.*, t.name AS topic_name
             FROM cards c
             JOIN topics t ON t.id = c.topic_id
+            WHERE t.active = 1
             ORDER BY RANDOM()
             LIMIT 1
             """
@@ -430,4 +441,27 @@ async def update_settings(db_path: str = DB_PATH, **kwargs: Any) -> None:
         await db.execute(
             f"UPDATE user_settings SET {set_clause} WHERE id = ?", values
         )
+        await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Topic activation
+# ---------------------------------------------------------------------------
+
+
+async def set_topic_active(
+    topic_id: int, active: bool, db_path: str = DB_PATH
+) -> None:
+    """Mark a single topic as active (included in study sessions) or inactive."""
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "UPDATE topics SET active = ? WHERE id = ?", (int(active), topic_id)
+        )
+        await db.commit()
+
+
+async def set_all_topics_active(active: bool, db_path: str = DB_PATH) -> None:
+    """Mark every topic as active or inactive at once."""
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("UPDATE topics SET active = ?", (int(active),))
         await db.commit()

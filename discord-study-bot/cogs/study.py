@@ -142,6 +142,117 @@ class RatingView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
+# Progress / topic-toggle view
+# ---------------------------------------------------------------------------
+
+
+def _progress_embed(topic_list: list[dict]) -> discord.Embed:
+    active_count = sum(1 for t in topic_list if t["active"])
+    total_cards = sum(t["card_count"] or 0 for t in topic_list if t["active"])
+    due_cards = sum(t["due_count"] or 0 for t in topic_list if t["active"])
+
+    embed = discord.Embed(
+        title="Study Progress",
+        description=(
+            f"Toggle topics on/off to control which questions you receive.\n"
+            f"**{active_count}/{len(topic_list)}** topics active  •  "
+            f"**{total_cards}** cards  •  **{due_cards}** due today"
+        ),
+        colour=COLOUR_INFO,
+    )
+    for t in topic_list:
+        icon = "✅" if t["active"] else "❌"
+        cards = t["card_count"] or 0
+        due = t["due_count"] or 0
+        embed.add_field(
+            name=f"{icon} {t['name']}",
+            value=f"{cards} card(s) | {due} due" + ("" if t["active"] else " | *inactive*"),
+            inline=True,
+        )
+    embed.set_footer(text="@mention the bot or DM it to update your progress in plain English")
+    return embed
+
+
+class ProgressView(discord.ui.View):
+    """Interactive view for toggling topic active states."""
+
+    def __init__(self, topic_list: list[dict]) -> None:
+        super().__init__(timeout=300)
+        self.topic_list = topic_list
+        self._build_buttons()
+
+    def _build_buttons(self) -> None:
+        self.clear_items()
+        # One button per topic (up to 20; rows 0-3)
+        for i, topic in enumerate(self.topic_list[:20]):
+            row = i // 5
+            label = topic["name"]
+            if len(label) > 20:
+                label = label[:19] + "…"
+            style = (
+                discord.ButtonStyle.success if topic["active"] else discord.ButtonStyle.secondary
+            )
+            btn = discord.ui.Button(
+                label=label,
+                style=style,
+                row=row,
+                custom_id=f"toggle_{topic['id']}",
+            )
+            btn.callback = self._make_toggle_callback(topic["id"])
+            self.add_item(btn)
+
+        # Enable All / Disable All on the last row (row 4)
+        enable_all = discord.ui.Button(
+            label="Enable All", style=discord.ButtonStyle.primary, row=4, custom_id="enable_all"
+        )
+        enable_all.callback = self._enable_all_callback
+        self.add_item(enable_all)
+
+        disable_all = discord.ui.Button(
+            label="Disable All", style=discord.ButtonStyle.danger, row=4, custom_id="disable_all"
+        )
+        disable_all.callback = self._disable_all_callback
+        self.add_item(disable_all)
+
+    def _make_toggle_callback(self, topic_id: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            # Find current state and flip it
+            topic = next((t for t in self.topic_list if t["id"] == topic_id), None)
+            if topic is None:
+                await interaction.response.defer()
+                return
+            new_active = not bool(topic["active"])
+            await db.set_topic_active(topic_id, new_active)
+            # Refresh topic list
+            self.topic_list = await db.get_topics()
+            self._build_buttons()
+            await interaction.response.edit_message(
+                embed=_progress_embed(self.topic_list), view=self
+            )
+        return callback
+
+    async def _enable_all_callback(self, interaction: discord.Interaction) -> None:
+        await db.set_all_topics_active(True)
+        self.topic_list = await db.get_topics()
+        self._build_buttons()
+        await interaction.response.edit_message(
+            embed=_progress_embed(self.topic_list), view=self
+        )
+
+    async def _disable_all_callback(self, interaction: discord.Interaction) -> None:
+        await db.set_all_topics_active(False)
+        self.topic_list = await db.get_topics()
+        self._build_buttons()
+        await interaction.response.edit_message(
+            embed=_progress_embed(self.topic_list), view=self
+        )
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
 # Cog
 # ---------------------------------------------------------------------------
 
@@ -169,12 +280,28 @@ class StudyCog(commands.Cog, name="Study"):
             source = "random"
 
         if card is None:
-            embed = discord.Embed(
-                title="No cards available",
-                description=(
+            topics = await db.get_topics()
+            inactive = [t for t in topics if not t["active"]]
+            if topics and all(not t["active"] for t in topics):
+                description = (
+                    "All your topics are currently inactive — you won't be asked questions "
+                    "until you enable at least one.\n\n"
+                    "Use `/progress` to toggle topics on, or just tell me (via @mention or DM) "
+                    "which topics you've covered."
+                )
+            elif not topics:
+                description = (
                     "You have no flashcards yet!\n\n"
                     "Add a topic with `/add_topic`, then add cards with `/add_question`."
-                ),
+                )
+            else:
+                description = (
+                    "No cards are available right now.\n\n"
+                    f"{len(inactive)} topic(s) are inactive. Use `/progress` to enable them."
+                )
+            embed = discord.Embed(
+                title="No cards available",
+                description=description,
                 colour=COLOUR_WARNING,
             )
             await interaction.followup.send(embed=embed)
@@ -301,8 +428,9 @@ class StudyCog(commands.Cog, name="Study"):
         for t in topic_list:
             due = t["due_count"] or 0
             total = t["card_count"] or 0
+            status = "✅ Active" if t["active"] else "❌ Inactive"
             value_lines = [
-                f"Cards: **{total}** | Due: **{due}**",
+                f"Status: **{status}** | Cards: **{total}** | Due: **{due}**",
             ]
             if t["description"]:
                 value_lines.insert(0, t["description"])
@@ -311,7 +439,10 @@ class StudyCog(commands.Cog, name="Study"):
                 value="\n".join(value_lines),
                 inline=False,
             )
-        embed.set_footer(text=f"{len(topic_list)} topic(s) total")
+        active_count = sum(1 for t in topic_list if t["active"])
+        embed.set_footer(
+            text=f"{active_count}/{len(topic_list)} topic(s) active  •  use /progress to toggle"
+        )
         await interaction.followup.send(embed=embed)
 
     # ------------------------------------------------------------------
@@ -504,6 +635,29 @@ class StudyCog(commands.Cog, name="Study"):
             colour=COLOUR_SUCCESS,
         )
         await interaction.response.send_message(embed=embed)
+
+    # ------------------------------------------------------------------
+    # /progress
+    # ------------------------------------------------------------------
+
+    @app_commands.command(
+        name="progress",
+        description="View and toggle which topics are active for study.",
+    )
+    async def progress(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        topic_list = await db.get_topics()
+        if not topic_list:
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    description="No topics yet. Run the seed script or use `/add_topic`.",
+                    colour=COLOUR_WARNING,
+                )
+            )
+            return
+        embed = _progress_embed(topic_list)
+        view = ProgressView(topic_list)
+        await interaction.followup.send(embed=embed, view=view)
 
     # ------------------------------------------------------------------
     # /import_topic
